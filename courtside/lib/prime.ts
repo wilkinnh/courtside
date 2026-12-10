@@ -3,10 +3,14 @@ import type {Game,WatchLink} from './catalog.ts';
 export const HHN_URL='https://www.primevideo.com/channel/17edab23-eb9f-95f2-999a-31e09e70f7d3';
 const SPORTS_URL='https://www.primevideo.com/sports';
 type Card={url:string;title:string;synopsis:string;service?:'prime'|'prime-hhn'};
-const cache=new Map<string,{expires:number;text:string}>();
+const cache=new Map<string,{expires:number;text:string;size:number}>();
 const inflight=new Map<string,Promise<string>>();
+const cacheBudget=8*1024*1024;
+let cachedBytes=0;
+function removeCached(url:string){const entry=cache.get(url);if(entry){cachedBytes-=entry.size;cache.delete(url);}}
 async function html(url:string){
  const cached=cache.get(url);if(cached&&cached.expires>Date.now())return cached.text;
+ if(cached)removeCached(url);
  if(inflight.has(url))return inflight.get(url)!;
  const task=(async()=>{
   const r=await fetch(url,{signal:AbortSignal.timeout(10000),redirect:'error',headers:{Accept:'text/html','Accept-Language':'en-US,en;q=0.9'}});
@@ -15,7 +19,10 @@ async function html(url:string){
   const chunks:Uint8Array[]=[];let size=0;
   while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>3000000){await reader.cancel();throw new Error('Prime response too large');}chunks.push(value);}
   const bytes=new Uint8Array(size);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length;}
-  const text=new TextDecoder().decode(bytes);cache.set(url,{text,expires:Date.now()+300000});if(cache.size>24)cache.delete(cache.keys().next().value!);return text;
+  const text=new TextDecoder().decode(bytes),estimatedSize=text.length*2,now=Date.now();
+  for(const [key,entry] of cache)if(entry.expires<=now)removeCached(key);
+  if(estimatedSize<=cacheBudget){while(cachedBytes+estimatedSize>cacheBudget)removeCached(cache.keys().next().value!);cache.set(url,{text,expires:now+300000,size:estimatedSize});cachedBytes+=estimatedSize;}
+  return text;
  })();inflight.set(url,task);try{return await task;}finally{inflight.delete(url);}
 }
 function documents(text:string){const docs:any[]=[];for(const match of text.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)){try{docs.push(JSON.parse(match[1]));}catch{}}return docs;}

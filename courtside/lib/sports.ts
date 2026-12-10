@@ -2,12 +2,29 @@ import {isFoxOneEventUrl,isFoxWebUrl} from './fox.ts';
 import {enrichProviderCatalogs,appleTvCandidate,appleTvUrl} from './provider-catalogs.ts';
 import {enrichPrime} from './prime.ts';
 import {leagues, services, type Game, type WatchLink} from './catalog.ts';
-const cache = new Map<string,{at:number;data:any}>();
+const cache = new Map<string,{at:number;data:any;size:number}>();
 const pending = new Map<string,Promise<any>>();
+const cacheTtl = 45000;
+const cacheBudget = 8 * 1024 * 1024;
+const maxResponseSize = 2 * 1024 * 1024;
+let cachedBytes = 0;
+function removeCached(url:string){const entry=cache.get(url);if(entry){cachedBytes-=entry.size;cache.delete(url);}}
 export async function jsonFetch(url:string){
- const hit=cache.get(url);if(hit && Date.now()-hit.at<45000)return hit.data;
+ const hit=cache.get(url);if(hit && Date.now()-hit.at<cacheTtl)return hit.data;
+ if(hit)removeCached(url);
  if(pending.has(url))return pending.get(url);
- const job=(async()=>{const r=await fetch(url,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(12000)});if(!r.ok)throw new Error(`Provider returned ${r.status}`);const data=await r.json();cache.set(url,{at:Date.now(),data});if(cache.size>100)cache.delete(cache.keys().next().value!);return data;})();
+ const job=(async()=>{
+  const r=await fetch(url,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(12000)});
+  if(!r.ok)throw new Error(`Provider returned ${r.status}`);
+  const reader=r.body?.getReader();if(!reader)throw new Error('Empty provider response');
+  const chunks:Uint8Array[]=[];let size=0;
+  while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>maxResponseSize){await reader.cancel();throw new Error('Provider response too large');}chunks.push(value);}
+  const bytes=new Uint8Array(size);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length;}
+  const text=new TextDecoder().decode(bytes);const data=JSON.parse(text);const estimatedSize=text.length*2;
+  const now=Date.now();for(const [key,entry] of cache)if(now-entry.at>=cacheTtl)removeCached(key);
+  if(estimatedSize<=cacheBudget){while(cachedBytes+estimatedSize>cacheBudget)removeCached(cache.keys().next().value!);cache.set(url,{at:now,data,size:estimatedSize});cachedBytes+=estimatedSize;}
+  return data;
+ })();
  pending.set(url,job);try{return await job;}finally{pending.delete(url);}
 }
 const allowedHosts=['espn.com','usanetwork.com','disneyplus.com','hbomax.com','max.com','xfinity.com','cbssports.com','nba.com','peacocktv.com','amazon.com','primevideo.com','paramountplus.com','tv.apple.com','foxsports.com','fox.com','mlb.com','nhl.com','nfl.com','youtube.com','tv.youtube.com','hulu.com','dazn.com'];

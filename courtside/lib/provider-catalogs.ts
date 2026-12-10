@@ -5,10 +5,15 @@ import {enrichParamount,paramountAppUrl} from './paramount.ts';
 import {isFoxWebUrl} from './fox.ts';
 import type {Game,WatchLink} from './catalog.ts';
 
-const cache=new Map<string,{at:number,text:string}>();
+const cache=new Map<string,{at:number;text:string;size:number}>();
 const pending=new Map<string,Promise<string>>();
+const cacheTtl=300000;
+const cacheBudget=8*1024*1024;
+let cachedBytes=0;
+function removeCached(url:string){const entry=cache.get(url);if(entry){cachedBytes-=entry.size;cache.delete(url);}}
 export async function catalogHtml(url:string,accept='text/html'):Promise<string>{
- const old=cache.get(url);if(old&&Date.now()-old.at<300000)return old.text;
+ const old=cache.get(url);if(old&&Date.now()-old.at<cacheTtl)return old.text;
+ if(old)removeCached(url);
  if(pending.has(url))return pending.get(url)!;
  const job=(async()=>{
   const r=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(10000),headers:{Accept:accept,'Accept-Language':'en-US'}});
@@ -17,7 +22,10 @@ export async function catalogHtml(url:string,accept='text/html'):Promise<string>
   const chunks:Uint8Array[]=[];let size=0;
   while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>4000000){await reader.cancel();throw new Error('Catalog too large');}chunks.push(value);}
   const bytes=new Uint8Array(size);let offset=0;for(const b of chunks){bytes.set(b,offset);offset+=b.length;}
-  const text=new TextDecoder().decode(bytes);cache.set(url,{at:Date.now(),text});if(cache.size>32)cache.delete(cache.keys().next().value!);return text;
+  const text=new TextDecoder().decode(bytes),estimatedSize=text.length*2,now=Date.now();
+  for(const [key,entry] of cache)if(now-entry.at>=cacheTtl)removeCached(key);
+  if(estimatedSize<=cacheBudget){while(cachedBytes+estimatedSize>cacheBudget)removeCached(cache.keys().next().value!);cache.set(url,{at:now,text,size:estimatedSize});cachedBytes+=estimatedSize;}
+  return text;
  })();pending.set(url,job);try{return await job;}finally{pending.delete(url);}
 }
 export function nextData(text:string){const m=/<script\b[^>]*id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i.exec(text);if(!m)throw new Error('Catalog data missing');return JSON.parse(m[1]);}
